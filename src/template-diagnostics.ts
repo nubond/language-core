@@ -8,19 +8,22 @@
  * - Unknown nb-* attribute names (typos)
  * - References to non-existent class members (this.nonExistent)
  * - nb-case / nb-default without parent nb-switch
- * - Repeat params used outside nb-repeat scope
+ * - Bare names no scope provides (repeat / injected params outside their
+ *   handler, lowercased repeat prefixes and nb-var names, unknown names)
  * - Binding shapes the runtime rejects or silently ignores
  * - nb-var evaluation order, per-element handler collisions
  * - Expressions the runtime cannot compile (or compiles as statements)
- * - nb-class / nb-style entry structure
+ * - nb-class / nb-style entry structure (quoted keys included)
+ * - nb-bound and '#' values reading a repeat's params (rows are reused)
  * - Containers, aspects and templates no project class registers
  */
 
-import { ParsedTemplate, TemplateAttribute, TemplateElement, getAllRepeatScopes, getAllLocalVars, isEvaluatedBinding, kebabToCamelCase, RESERVED_CONTEXT_NAMES } from './template-parser';
+import { ParsedTemplate, TemplateAttribute, TemplateElement, getAllLocalVars, findEnclosingElement, isEvaluatedBinding, kebabToCamelCase, RESERVED_CONTEXT_NAMES } from './template-parser';
 import { parseExpression, maskNonCode } from './expression-parser';
+import { collectFreeIdentifiers, getGlobalNameCatalog, FreeIdentifier } from './expression-scope';
 import { isNAttribute, getHandlerInfo, ALL_NB_ATTRIBUTES, PREFIX_ATTRIBUTES, COMMON_DOM_EVENTS } from './attribute-registry';
 import { getAllGlobalObjects, getAllGlobalFunctions, getAllGlobalConstants } from './globals-registry';
-import { DecoratorAnalyzer } from './decorator-analyzer';
+import { DecoratorAnalyzer, TemplateAssociation } from './decorator-analyzer';
 import { Constants } from './constants';
 
 /**
@@ -340,66 +343,11 @@ export function computeTemplateDiagnostics(parsed: ParsedTemplate, htmlFilePath:
                 }
             }
         }
-
-        // 4. Check for repeat params used without an injecting nb-repeat
-        // scope. Note: a *prefixed* scope (nb-repeat:outer) injects only
-        // the prefixed names (outerItem, …) — bare 'item' is still
-        // unavailable inside it, so the injected-name set is computed per
-        // scope instead of treating any ancestor nb-repeat as a pass.
-        if (associations.length > 0 && binding.expression && isEvaluated) {
-            const repeatParams = ['item', 'index', 'count'];
-            const injectedNames = new Set<string>();
-            // An nb-repeat's OWN collection expression is evaluated with
-            // the parent params — its own item/index/count don't exist
-            // yet, so the scope contributed by this very attribute must
-            // not suppress the warning (`nb-repeat="item.x"` with no
-            // outer repeat throws at runtime).
-            const ownRepeat = binding.baseName === 'nb-repeat' ? binding : undefined;
-            for (const scope of getAllRepeatScopes(parsed, binding.valueSpan.start, ownRepeat)) {
-                if (scope.prefix) {
-                    injectedNames.add(`${scope.prefix}Item`);
-                    injectedNames.add(`${scope.prefix}Index`);
-                    injectedNames.add(`${scope.prefix}Count`);
-                } else {
-                    for (const p of repeatParams) injectedNames.add(p);
-                }
-            }
-            // Scan a masked copy: string/template-literal text, comments,
-            // and regex literals blanked (offset-preserving). This shares
-            // maskNonCode with every other provider — the previous ad-hoc
-            // extractCodeParts scanner didn't know regex literals, so a
-            // quote inside /['"]/ derailed it.
-            const maskedCode = maskNonCode(binding.expression);
-            // Collect nb-var local variable names visible at this binding.
-            // The consumer-aware overload applies the runtime gating rules
-            // (an nb-repeat's own expression never sees same-element vars;
-            // reserved-named vars are never created, so a `nb-var:item`
-            // must not suppress the repeat-param warning).
-            const localVarNames = new Set(getAllLocalVars(parsed, binding.nameSpan.start, binding).map(v => v.varName));
-            // Arrow-function parameters shadow the injected names — an
-            // `item` in `rows.forEach(item => …)` is the callback's own
-            // binding, not the repeat param (false positive otherwise).
-            const arrowParams = collectArrowParams(maskedCode);
-            for (const paramName of repeatParams) {
-                if (injectedNames.has(paramName)) continue;
-                if (arrowParams.has(paramName)) continue;
-                if (isIdentifierUsedAsValue(maskedCode, paramName)) {
-                    // Only warn if it's not also a class member or nb-var local
-                    const isClassMember = associations.some(assoc =>
-                        assoc.members.some(m => m.name === paramName)
-                    );
-                    if (!isClassMember && !localVarNames.has(paramName)) {
-                        diagnostics.push({
-                            start: binding.valueSpan.start,
-                            end: binding.valueSpan.end,
-                            message: `'${paramName}' is a repeat parameter but this element is not inside an 'nb-repeat' scope.`,
-                            severity: TemplateDiagnosticSeverity.Information,
-                        });
-                    }
-                }
-            }
-        }
     }
+
+    // 4. (Bare names — repeat parameters, injected parameters, unknown
+    // identifiers — are resolved by the scope check that runs on every
+    // compiled expression in step 7.)
 
     // 5. nb-var evaluation-order checks (template-only semantics — no
     // TS association required).
@@ -411,8 +359,10 @@ export function computeTemplateDiagnostics(parsed: ParsedTemplate, htmlFilePath:
     checkDuplicateDefaults(parsed, componentTags, diagnostics);
 
     // 7. Expressions the runtime cannot compile, plus the nb-class /
-    // nb-style entry structure the handlers parse at construction.
-    checkExpressions(parsed, diagnostics);
+    // nb-style entry structure the handlers parse at construction; every
+    // expression that compiles then goes through the scope check.
+    checkExpressions(parsed, diagnostics,
+                     createScopeCheck(parsed, associations, transformerNames, transformerFunctionNames, diagnostics));
 
     // 8. Entity names no analyzed class registers (TS association required —
     // without one the project was not analyzed and every name would miss).
@@ -1058,20 +1008,56 @@ function splitValueEntriesInternal(value: string, separatorChar: string, separat
 }
 
 /**
+ * An expression that compiled, as the scope check receives it: the text the
+ * runtime compiles (prefix stripped, trimmed), how it is compiled, and where
+ * its characters sit in the document.
+ */
+interface CompiledExpression {
+    binding: TemplateAttribute;
+    /** The element carrying the binding (undefined for a `{{ }}` interpolation). */
+    element: TemplateElement | undefined;
+    expression: string;
+    /** Compiled with the multiple-statement fallback. */
+    statements: boolean;
+    /** Written with the '#' one-time prefix. */
+    singleBind: boolean;
+    /** Document offset of `expression[index]` (`index === expression.length` maps the end). */
+    toDocument: (index: number) => number;
+    /** Document span of the whole binding / entry, for diagnostics about the expression as a whole. */
+    start: number;
+    end: number;
+}
+
+type ExpressionVisitor = (compiled: CompiledExpression) => void;
+
+/** Called by checkCompiles with the compiled expression and the index in `text` where it starts. */
+type CompiledCallback = (expression: string, statements: boolean, singleBind: boolean, indexInText: number) => void;
+
+/**
  * Compile one expression the way `ExpressionDetails` + `ExpressionExecutor`
  * would and report what fails. `text` is the value as the handler hands it to
  * `ExpressionDetails.create` (prefix included); '@' constants are quoted by
- * the runtime and always compile.
+ * the runtime and always compile. `onCompiled` receives every expression the
+ * runtime ends up running.
  */
 function checkCompiles(text: string, start: number, end: number, handlerName: string,
-                       entrySeparatorHint: boolean, diagnostics: TemplateDiagnostic[], note: string = ''): void {
+                       entrySeparatorHint: boolean, diagnostics: TemplateDiagnostic[], note: string = '',
+                       onCompiled?: CompiledCallback): void {
     const trimmed = text.trim();
     if (trimmed.startsWith('@')) {
         return;
     }
 
-    const expression = trimmed.startsWith('#') ? trimmed.substring(1).trim() : trimmed;
+    const singleBind = trimmed.startsWith('#');
+    const afterPrefix = singleBind ? trimmed.substring(1) : trimmed;
+    const expression = afterPrefix.trim();
     const result = compileExpression(expression);
+
+    if ((result.kind !== 'error') && (onCompiled !== undefined)) {
+        const indexInText = (text.length - text.trimStart().length) + (singleBind ? 1 : 0) +
+                            (afterPrefix.length - afterPrefix.trimStart().length);
+        onCompiled(expression, result.kind === 'statements', singleBind, indexInText);
+    }
 
     if (result.kind === 'error') {
         // `{a: x, b: y}` / `color: x, width: y` — a ',' where the handler
@@ -1189,7 +1175,7 @@ function decodeAttributeValue(raw: string): DecodedValue {
  *   passed to `setProperty` verbatim and silently ignored (framework L-38).
  * - nb-container: '@Name' / '%slot' are names, not expressions.
  */
-function checkExpressions(parsed: ParsedTemplate, diagnostics: TemplateDiagnostic[]): void {
+function checkExpressions(parsed: ParsedTemplate, diagnostics: TemplateDiagnostic[], visitor?: ExpressionVisitor): void {
     // `allBindings` (not the elements' nbAttributes) so `{{ }}` interpolations,
     // which belong to no element, are compiled too.
     const owners = new Map<TemplateAttribute, TemplateElement>();
@@ -1215,16 +1201,26 @@ function checkExpressions(parsed: ParsedTemplate, diagnostics: TemplateDiagnosti
         const value = decodeAttributeValue(rawValue);
         // decoded-text index → absolute document offset
         const at = (index: number) => binding.valueSpan.start + value.offsets[index];
+        const element = owners.get(binding);
+
+        // Callback forwarding a compiled expression of some text (whose index
+        // i sits at document offset textAt(i)) to the visitor.
+        const visit: VisitFactory = (textAt, start, end) =>
+            (visitor === undefined) ? undefined : (expression, statements, singleBind, indexInText) => visitor({
+                binding, element, expression, statements, singleBind, start, end,
+                toDocument: index => textAt(indexInText + index),
+            });
 
         if (binding.baseName === 'nb-class' && binding.expressionPrefix === undefined) {
-            checkClassEntries(owners.get(binding), binding, value.text, at, diagnostics);
+            checkClassEntries(element, binding, value.text, at, diagnostics, visit);
         } else if (binding.baseName === 'nb-class' && isBracketForm(binding.expression)) {
             continue;   // checkBindingShape already reports the prefixed array/conditional form
         } else if (binding.baseName === 'nb-style') {
-            checkStyleEntries(binding, value.text, at, diagnostics);
+            checkStyleEntries(binding, value.text, at, diagnostics, visit);
         } else if (EXPRESSION_VALUE_HANDLERS.has(binding.baseName) ||
                    ((binding.baseName === 'nb-container') && (binding.expressionPrefix !== '%'))) {
-            checkCompiles(value.text, binding.valueSpan.start, binding.valueSpan.end, binding.baseName, false, diagnostics, note);
+            checkCompiles(value.text, binding.valueSpan.start, binding.valueSpan.end, binding.baseName, false, diagnostics, note,
+                          visit(at, binding.valueSpan.start, binding.valueSpan.end));
         }
     }
 }
@@ -1235,8 +1231,28 @@ function isBracketForm(expression: string): boolean {
     return (trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'));
 }
 
+/** Builds the checkCompiles callback for an expression whose text index i sits at document offset textAt(i). */
+type VisitFactory = (textAt: (index: number) => number, start: number, end: number) => CompiledCallback | undefined;
+
+/**
+ * Document-offset mapper for the text of one split entry. Entry text equals
+ * its source slice unless an escaped separator ('\;') lost its backslash —
+ * then offsets are not recoverable per character and everything maps to the
+ * entry start (diagnostics then fall back to the entry span).
+ */
+function entryTextAt(entry: ValueEntry, innerStart: number, at: (index: number) => number): (index: number) => number {
+    return (entry.end - entry.start === entry.text.length)
+        ? index => at(innerStart + entry.start + index)
+        : () => at(innerStart + entry.start);
+}
+
+/** `'a-b'`, `"a-b"` or `` `a-b` `` — a key written as a JS string literal. */
+function isQuotedKey(key: string): boolean {
+    return (key.length >= 2) && /^(['"`]).*\1$/s.test(key);
+}
+
 function checkClassEntries(el: TemplateElement | undefined, binding: TemplateAttribute, value: string, at: (index: number) => number,
-                           diagnostics: TemplateDiagnostic[]): void {
+                           diagnostics: TemplateDiagnostic[], visit: VisitFactory): void {
     const trimmed = value.trim();
     const trimmedStart = value.length - value.trimStart().length;
 
@@ -1250,7 +1266,8 @@ function checkClassEntries(el: TemplateElement | undefined, binding: TemplateAtt
     const isConditional = trimmed.startsWith('{') && trimmed.endsWith('}');
     const isArray = trimmed.startsWith('[') && trimmed.endsWith(']');
     if (!isConditional && !isArray) {
-        checkCompiles(value, binding.valueSpan.start, binding.valueSpan.end, binding.baseName, false, diagnostics);
+        checkCompiles(value, binding.valueSpan.start, binding.valueSpan.end, binding.baseName, false, diagnostics, '',
+                      visit(at, binding.valueSpan.start, binding.valueSpan.end));
         return;
     }
 
@@ -1263,7 +1280,10 @@ function checkClassEntries(el: TemplateElement | undefined, binding: TemplateAtt
             pushOnValue(`'nb-class' array '${trimmed}' has no entries — the runtime logs "class array expression … has an empty value." and applies no classes.`);
         }
         for (const entry of entries) {
-            checkCompiles(entry.text, at(innerStart + entry.start), at(innerStart + entry.end), binding.baseName, true, diagnostics);
+            const entryStart = at(innerStart + entry.start);
+            const entryEnd = at(innerStart + entry.end);
+            checkCompiles(entry.text, entryStart, entryEnd, binding.baseName, true, diagnostics, '',
+                          visit(entryTextAt(entry, innerStart, at), entryStart, entryEnd));
         }
         return;
     }
@@ -1298,6 +1318,12 @@ function checkClassEntries(el: TemplateElement | undefined, binding: TemplateAtt
         // (Entries arrive trimmed, so a name before ':' is never empty — the
         // runtime's "class name can't be empty." branch is unreachable.)
         const className = entry.text.substring(0, separatorIndex).trim();
+        // Keys are taken verbatim (only trimmed): a quoted key toggles a class
+        // whose name includes the quotes — DOMTokenList accepts it, no
+        // stylesheet ever matches it, nothing is logged.
+        if (isQuotedKey(className)) {
+            pushOnEntry(`Class key ${className} is taken literally — the runtime toggles a class named ${className}, quotes included, which no stylesheet matches (nothing is logged). 'nb-class' keys need no quotes, even with '-': write '{${className.slice(1, -1)}: …}'.`);
+        }
         // Same order as ConditionExpressionData: the duplicate check sees
         // only names that were actually bound, so a repeated static name is
         // reported as static both times.
@@ -1311,12 +1337,14 @@ function checkClassEntries(el: TemplateElement | undefined, binding: TemplateAtt
         }
         bound.add(className);
 
-        checkCompiles(entry.text.substring(separatorIndex + 1), entryStart, entryEnd, binding.baseName, true, diagnostics);
+        const textAt = entryTextAt(entry, innerStart, at);
+        checkCompiles(entry.text.substring(separatorIndex + 1), entryStart, entryEnd, binding.baseName, true, diagnostics, '',
+                      visit(index => textAt(separatorIndex + 1 + index), entryStart, entryEnd));
     }
 }
 
 function checkStyleEntries(binding: TemplateAttribute, value: string, at: (index: number) => number,
-                           diagnostics: TemplateDiagnostic[]): void {
+                           diagnostics: TemplateDiagnostic[], visit: VisitFactory): void {
     for (const entry of splitValueEntries(value, ';', '\\')) {
         const entryStart = at(entry.start);
         const entryEnd = at(entry.end);
@@ -1340,15 +1368,343 @@ function checkStyleEntries(binding: TemplateAttribute, value: string, at: (index
         // Custom properties ('--myColor') are case-sensitive by spec and
         // valid as written; any other uppercase name is camelCase, which
         // setProperty silently ignores.
-        if (!propertyName.startsWith('--') && /[A-Z]/.test(propertyName)) {
+        if (isQuotedKey(propertyName)) {
+            pushOnEntry(`Style property ${propertyName} reaches style.setProperty() with its quotes, which names no CSS property — this style is silently never applied. Write '${propertyName.slice(1, -1)}: …' without quotes.`);
+        } else if (!propertyName.startsWith('--') && /[A-Z]/.test(propertyName)) {
             const kebabName = propertyName.replace(/[A-Z]/g, ch => '-' + ch.toLowerCase());
             pushOnEntry(`'${propertyName}' is passed to style.setProperty() verbatim, which accepts only kebab-case CSS names — this style is silently never applied. Write '${kebabName}'.`);
         }
 
-        checkCompiles(entry.text.substring(separatorIndex + 1), entryStart, entryEnd, binding.baseName, true, diagnostics);
+        const textAt = entryTextAt(entry, 0, at);
+        checkCompiles(entry.text.substring(separatorIndex + 1), entryStart, entryEnd, binding.baseName, true, diagnostics, '',
+                      visit(index => textAt(separatorIndex + 1 + index), entryStart, entryEnd));
     }
 }
 
+// ---- Scope check (bare names) ----
+
+/** Parameters each handler injects into its own expression (Events / Bound → ExpressionExecParamsHelper). */
+const HANDLER_INJECTED_PARAMS: ReadonlyMap<string, ReadonlySet<string>> = new Map(
+    ['nb-event', 'nb-bound'].map(name => [name, new Set((getHandlerInfo(name)?.injectedParams ?? []).map(p => p.name))]));
+
+/** Every handler-injected name → the handlers that inject it. */
+const HANDLER_PARAM_OWNERS: ReadonlyMap<string, string[]> = (() => {
+    const owners = new Map<string, string[]>();
+    for (const [handler, names] of HANDLER_INJECTED_PARAMS) {
+        for (const name of names) {
+            owners.set(name, [...(owners.get(name) ?? []), handler]);
+        }
+    }
+    return owners;
+})();
+
+const REPEAT_PARAM_NAMES = ['item', 'index', 'count'] as const;
+
+/** Where a repeat-injected name comes from. */
+interface RepeatName {
+    attr: TemplateAttribute;
+    element: TemplateElement;
+    /** Which of the repeat's three parameters the name is. */
+    param: typeof REPEAT_PARAM_NAMES[number];
+}
+
+/** A read of a repeat parameter whose value can change under a reused row: `name` as the expression wrote it. */
+interface StaleRead {
+    name: string;
+    source: RepeatName;
+    /** The nb-var the expression read, when the parameter reached it through one. */
+    via?: string;
+}
+
+/** The names a binding's expressions can read besides globals and transformers. */
+interface BindingScope {
+    /** Runtime names of the enclosing repeats' params (innermost wins). */
+    repeatNames: Map<string, RepeatName>;
+    /** nb-var locals the runtime creates, with the attribute that declares each. */
+    localVars: Map<string, TemplateAttribute>;
+    /** Parameters this binding's own handler injects (nb-event / nb-bound). */
+    injected: ReadonlySet<string>;
+    /** Runtime prefixes of the prefixed repeats in scope (for the bare 'item' hint). */
+    prefixes: string[];
+}
+
+/**
+ * Mirror of what a binding's compiled function receives as parameters:
+ * - the params of every enclosing nb-repeat, the binding's own element
+ *   included — but not for that element's nb-repeat expression itself, which
+ *   runs before its params exist. Only the first nb-repeat of an element
+ *   counts (L-20), and a repeat whose prefix the runtime refuses (invalid
+ *   identifier, transformer collision) injects nothing. The runtime prefix
+ *   is the browser-lowercased suffix + 'Item' / 'Index' / 'Count';
+ * - the nb-var locals `getAllLocalVars` gates per consumer, minus names
+ *   the runtime refuses for a transformer collision. On an nb-var binding
+ *   every sibling var counts — reading one too early is reported by the
+ *   evaluation-order check;
+ * - the parameters nb-event / nb-bound inject into their own expression.
+ */
+function computeBindingScope(parsed: ParsedTemplate, binding: TemplateAttribute, element: TemplateElement | undefined,
+                             transformerNames: ReadonlySet<string>, transformerFunctionNames: ReadonlySet<string>): BindingScope {
+    const repeatNames = new Map<string, RepeatName>();
+    const prefixes: string[] = [];
+
+    for (let current = element ?? findEnclosingElement(parsed, binding.nameSpan.start); current; current = current.parent) {
+        const repeat = current.nbAttributes.find(a => a.baseName === 'nb-repeat');
+        if ((repeat === undefined) || (repeat === binding)) continue;
+
+        let names: string[];
+        if (repeat.suffix === undefined) {
+            names = [...REPEAT_PARAM_NAMES];
+        } else {
+            const prefix = repeat.suffix.toLowerCase();
+            names = ['Item', 'Index', 'Count'].map(p => prefix + p);
+            if (!isValidIdentifier(prefix) || names.some(n => transformerFunctionNames.has(n))) continue;
+            prefixes.push(prefix);
+        }
+        names.forEach((name, i) => {
+            if (!repeatNames.has(name)) {
+                repeatNames.set(name, { attr: repeat, element: current, param: REPEAT_PARAM_NAMES[i] });
+            }
+        });
+    }
+
+    const localVars = new Map<string, TemplateAttribute>();
+    for (const { varName, attr } of getAllLocalVars(parsed, binding.nameSpan.start, binding)) {
+        if (!transformerNames.has(varName.toLowerCase()) && !localVars.has(varName)) {
+            localVars.set(varName, attr);
+        }
+    }
+    if ((binding.baseName === 'nb-var') && (element !== undefined)) {
+        for (const attr of element.nbAttributes) {
+            if ((attr.baseName === 'nb-var') && attr.suffix) {
+                const varName = kebabToCamelCase(attr.suffix);
+                if (!RESERVED_CONTEXT_NAMES.has(varName.toLowerCase()) && !transformerNames.has(varName.toLowerCase())) {
+                    localVars.set(varName, attr);
+                }
+            }
+        }
+    }
+
+    return {
+        repeatNames,
+        localVars,
+        injected: HANDLER_INJECTED_PARAMS.get(binding.baseName) ?? new Set<string>(),
+        prefixes,
+    };
+}
+
+/**
+ * Handlers whose '#' means something else than "freeze this value": nb-event
+ * ('#' = run once, then unsubscribe), nb-bound (always single-bind, see the
+ * nb-bound row-reuse check), nb-repeat (its own expression is outside its scope).
+ */
+const NON_FREEZING_SINGLE_BIND: ReadonlySet<string> = new Set(['nb-event', 'nb-bound', 'nb-repeat']);
+
+/**
+ * Resolve every bare name a compiled expression reads, the way the runtime's
+ * `new Function(<transformers>, … function(<params>) …)` does (gaps G1, G3, G6):
+ * - a name injected only into another handler (`nativeElement` in nb-value),
+ *   or a repeat parameter outside any repeat that injects it: Error — no
+ *   runtime state creates it, every evaluation throws a ReferenceError
+ *   (`event` falls back to the deprecated `window.event` instead);
+ * - a name that differs only in case from one in scope (`fillChoiceItem`
+ *   while `nb-repeat:fillChoice` injects `fillchoiceItem`, the browser having
+ *   lowercased the attribute): Error naming the working spelling;
+ * - a class member name that is also a lowercase browser global (`close()`,
+ *   `name`): Warning — the bare name reads `window`, never `this`;
+ * - any other name that is no global of TypeScript's ES / DOM libs: Warning
+ *   (the app or a library may define the global / transformer itself).
+ * Name checks need a TS association: a template without one may be a
+ * `$Template` injected into another template's repeat / var scope.
+ *
+ * Independent of the association, reads of a repeat's params by
+ * - nb-bound: Warning — it runs once per element, and nb-repeat reuses its
+ *   elements by index, so it never sees a later item;
+ * - a '#' expression: Information — frozen at the item the row element held
+ *   when the value first resolved.
+ * Only reads that can go stale count: item and count, an index used as a
+ * lookup key (`this.rows[index]`, `this.rows.at(index)`), and an nb-var
+ * computed from one of those. nb-repeat keeps each element at its position
+ * and binds the element at position i as index i — the first, itemless pass
+ * over an empty collection included (it already reads 0, and that element
+ * becomes row 0) — so any other read of an index cannot go stale (pinned by
+ * the framework's tests/RepeatIndexStability.spec.ts). An index passed to
+ * some other call (`this.labelFor(index)`) is taken as not a lookup.
+ */
+function createScopeCheck(parsed: ParsedTemplate, associations: TemplateAssociation[],
+                          transformerNames: ReadonlySet<string>, transformerFunctionNames: ReadonlySet<string>,
+                          diagnostics: TemplateDiagnostic[]): ExpressionVisitor {
+    const catalog = getGlobalNameCatalog();
+    const checksNames = associations.length > 0;
+    const memberNames = new Set(associations.flatMap(a => a.members.map(m => m.name)));
+    const classNames = associations.map(a => a.className).join(' | ');
+
+    const scopes = new Map<TemplateAttribute, BindingScope>();
+    const boundReported = new Set<TemplateAttribute>();
+
+    const scopeOf = (binding: TemplateAttribute, element: TemplateElement | undefined): BindingScope => {
+        let scope = scopes.get(binding);
+        if (scope === undefined) {
+            scope = computeBindingScope(parsed, binding, element, transformerNames, transformerFunctionNames);
+            scopes.set(binding, scope);
+        }
+        return scope;
+    };
+
+    // The reads among `ids` that can go stale under a reused row (see above).
+    const staleReadsOf = (ids: FreeIdentifier[], scope: BindingScope): StaleRead[] => ids.flatMap(id => {
+        const varAttr = scope.localVars.get(id.name);
+        if (varAttr !== undefined) {
+            return staleReadsOfVar(varAttr).map(r => ({ ...r, via: id.name }));
+        }
+        if (scope.injected.has(id.name) || transformerFunctionNames.has(id.name)) return [];
+        const source = scope.repeatNames.get(id.name);
+        return ((source !== undefined) && ((source.param !== 'index') || id.inLookupKey)) ? [{ name: id.name, source }] : [];
+    });
+
+    // The stale reads an nb-var's value is computed from (memoized; a var
+    // reading itself, or a cycle, adds nothing).
+    const varReads = new Map<TemplateAttribute, StaleRead[]>();
+    const staleReadsOfVar = (attr: TemplateAttribute): StaleRead[] => {
+        let reads = varReads.get(attr);
+        if (reads !== undefined) return reads;
+        varReads.set(attr, []);
+        reads = [];
+        const text = decodeAttributeValue(attr.value).text.trim();
+        if (!text.startsWith('@')) {
+            const expression = (text.startsWith('#') ? text.substring(1) : text).trim();
+            const result = compileExpression(expression);
+            const ids = (result.kind === 'error') ? undefined : collectFreeIdentifiers(expression, result.kind === 'statements');
+            if (ids !== undefined) {
+                const element = parsed.elements.find(el => el.nbAttributes.includes(attr));
+                reads = staleReadsOf(ids, scopeOf(attr, element)).map(r => ({ name: r.name, source: r.source }));
+            }
+        }
+        varReads.set(attr, reads);
+        return reads;
+    };
+
+    // `'item'`, `'label' (from 'item')` — the names as the expression wrote them.
+    const describe = (reads: StaleRead[]): string => {
+        const roots = new Map<string, Set<string>>();
+        for (const r of reads) {
+            const key = r.via ?? r.name;
+            if (!roots.has(key)) roots.set(key, new Set());
+            if (r.via !== undefined) roots.get(key)!.add(`'${r.name}'`);
+        }
+        return [...roots].map(([key, from]) => (from.size > 0) ? `'${key}' (from ${[...from].join(', ')})` : `'${key}'`).join(', ');
+    };
+
+    const resolve = (name: string, scope: BindingScope): { message: string; severity: TemplateDiagnosticSeverity } | undefined => {
+        const injectingHandlers = HANDLER_PARAM_OWNERS.get(name);
+        if (injectingHandlers !== undefined) {
+            const where = injectingHandlers.map(h => `'${h}'`).join(' and ');
+            return {
+                message: name === 'event'
+                    ? `'event' is injected only into ${where} expressions — here it is the browser's deprecated 'window.event', which is undefined outside an event dispatch.`
+                    : `'${name}' is injected only into ${where} expressions — here it is not defined, and the runtime throws a ReferenceError on every evaluation.`,
+                severity: TemplateDiagnosticSeverity.Error,
+            };
+        }
+
+        if ((REPEAT_PARAM_NAMES as ReadonlyArray<string>).includes(name)) {
+            const prefixed = scope.prefixes.map(p => `'${p}${name.charAt(0).toUpperCase()}${name.substring(1)}'`);
+            return {
+                message: `'${name}' is a repeat parameter but this element is not inside an 'nb-repeat' scope that injects it — it is not defined here, and the runtime throws a ReferenceError on every evaluation.` +
+                         (prefixed.length > 0 ? ` The prefixed repeat in scope injects ${prefixed.join(' / ')} instead.` : '') +
+                         (memberNames.has(name) ? ` Did you mean 'this.${name}'?` : ''),
+                severity: TemplateDiagnosticSeverity.Error,
+            };
+        }
+
+        if ((catalog?.all.has(name) ?? false) || GLOBAL_SCOPE_NAMES.has(name)) {
+            if (memberNames.has(name) && (catalog?.windowOnly.has(name) ?? false)) {
+                return {
+                    message: `'${name}' here is the browser global 'window.${name}', not the '${classNames}' member — a bare name never reads the context. Write 'this.${name}'.`,
+                    severity: TemplateDiagnosticSeverity.Warning,
+                };
+            }
+            return undefined;
+        }
+
+        const lower = name.toLowerCase();
+        const sameButCase = [...scope.repeatNames.keys(), ...scope.localVars.keys(), ...scope.injected].find(n => n.toLowerCase() === lower);
+        if (sameButCase !== undefined) {
+            const source = scope.repeatNames.get(sameButCase)?.attr ?? scope.localVars.get(sameButCase);
+            return {
+                message: (source !== undefined)
+                    ? `'${name}' is not defined — the browser lowercases attribute names, so '${source.fullName}' provides '${sameButCase}'. Write '${sameButCase}'; '${name}' throws a ReferenceError on every evaluation.`
+                    : `'${name}' is not defined — the injected parameter is spelled '${sameButCase}'. '${name}' throws a ReferenceError on every evaluation.`,
+                severity: TemplateDiagnosticSeverity.Error,
+            };
+        }
+
+        if (catalog === undefined) {
+            return undefined;   // no global catalog: an unknown name may be a global after all
+        }
+
+        return {
+            message: `'${name}' is not defined here — it is no repeat or 'nb-var' name, injected parameter, known @Transformer or browser global, so the runtime throws a ReferenceError on every evaluation.` +
+                     (memberNames.has(name)
+                         ? ` Did you mean 'this.${name}'?`
+                         : ` If the app defines a global '${name}' or a library registers it as a transformer, ignore this.`),
+            severity: TemplateDiagnosticSeverity.Warning,
+        };
+    };
+
+    return compiled => {
+        const freeIdentifiers = collectFreeIdentifiers(compiled.expression, compiled.statements);
+        if (freeIdentifiers === undefined) return;
+
+        const scope = scopeOf(compiled.binding, compiled.element);
+
+        const spanOf = (id: FreeIdentifier): { start: number; end: number } => {
+            const start = compiled.toDocument(id.start);
+            const end = compiled.toDocument(id.end);
+            return (end > start) ? { start, end } : { start: compiled.start, end: compiled.end };
+        };
+
+        const reported = new Set<string>();
+
+        for (const id of freeIdentifiers) {
+            if (!checksNames || reported.has(id.name)) continue;
+            if (scope.localVars.has(id.name) || scope.injected.has(id.name) || transformerFunctionNames.has(id.name) || scope.repeatNames.has(id.name)) continue;
+
+            const problem = resolve(id.name, scope);
+            if (problem !== undefined) {
+                reported.add(id.name);
+                diagnostics.push({ ...spanOf(id), ...problem });
+            }
+        }
+
+        const binding = compiled.binding;
+        const checksBound = (binding.baseName === 'nb-bound') && !boundReported.has(binding);
+        if (!checksBound && !(compiled.singleBind && !NON_FREEZING_SINGLE_BIND.has(binding.baseName))) return;
+
+        const staleReads = staleReadsOf(freeIdentifiers, scope);
+        if (staleReads.length === 0) return;
+        const names = describe(staleReads);
+
+        if (checksBound) {
+            boundReported.add(binding);
+            const onRepeatedElement = staleReads.some(r => r.source.element === compiled.element);
+            diagnostics.push({
+                start: binding.nameSpan.start,
+                end: binding.nameSpan.end,
+                message: onRepeatedElement
+                    ? `'nb-bound' runs once per element, and this is the repeated element itself: it read ${names} when the element was first bound — undefined if the collection started empty — and nb-repeat reuses its elements by index, so it never sees a later item. Bind per-item data with a regular binding ('nb-attr', 'nb-prop', 'nb-value', …) instead.`
+                    : `'nb-bound' runs once per element: this row read ${names} when it was created, and nb-repeat reuses its rows by index, so after the collection changes this handler never sees the row's new item. Bind per-item data with a regular binding ('nb-attr', 'nb-prop', 'nb-value', …) instead.`,
+                severity: TemplateDiagnosticSeverity.Warning,
+            });
+        } else {
+            diagnostics.push({
+                start: compiled.start,
+                end: compiled.end,
+                message: `'#' freezes this value at its first non-undefined result, per element — and nb-repeat reuses its elements by index, so after the collection changes this row keeps the value computed from ${names} of the item it held first. Drop the '#' if the collection can change.`,
+                severity: TemplateDiagnosticSeverity.Information,
+            });
+        }
+    };
+}
 
 // ---- Entity references ----
 
@@ -1502,20 +1858,11 @@ const GLOBAL_SCOPE_NAMES = new Set<string>([
 ]);
 
 /**
- * True when `name` appears in `code` as a value reference — i.e. not as a
- * key in an object literal (`{item: 1}`, `{a, item: 2}`) or in nb-class's
- * `;`-separated conditional format (`{active: expr; item: expr}`), where the
- * identifier is a property/class name, not a use of the injected variable.
- * Ternaries stay flagged: in `cond ? item : other` the char before `item`
- * is `?`, not a key-position delimiter.
- */
-function isIdentifierUsedAsValue(code: string, name: string): boolean {
-    return findIdentifierValueIndex(code, name) !== -1;
-}
-
-/**
- * Index of the first value-position occurrence of `name` in `code`
- * (same key-position rules as isIdentifierUsedAsValue), or -1. Callers that
+ * Index of the first value-position occurrence of `name` in `code`, or -1 —
+ * an occurrence as a key in an object literal (`{item: 1}`, `{a, item: 2}`)
+ * or in nb-class's `;`-separated conditional format (`{active: expr; item: expr}`)
+ * names a property/class, not the variable. Ternaries stay value positions:
+ * in `cond ? item : other` the char before `item` is `?`. Callers that
  * need a diagnostic range must pass offset-preserving code (maskNonCode),
  * not extractCodeParts output — the latter compacts the string.
  */

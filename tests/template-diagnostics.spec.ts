@@ -310,9 +310,12 @@ describe('computeTemplateDiagnostics — severity classification', () => {
         expect(severityOf('<div nb-in:data="this.name"></div>', 'never consumed')).toBe(TemplateDiagnosticSeverity.Warning);
     });
 
-    it('keeps unknown entity names and repeat-scope hints at Information', () => {
+    it('keeps unknown entity names at Information', () => {
         expect(severityOf('<div nb-container="@Missing"></div>', 'No @Container')).toBe(TemplateDiagnosticSeverity.Information);
-        expect(severityOf('<div nb-value="item"></div>', 'repeat parameter')).toBe(TemplateDiagnosticSeverity.Information);
+    });
+
+    it('reports a repeat parameter outside any repeat as Error (a ReferenceError on every evaluation)', () => {
+        expect(severityOf('<div nb-value="item"></div>', 'repeat parameter')).toBe(TemplateDiagnosticSeverity.Error);
     });
 });
 
@@ -465,5 +468,275 @@ describe('computeTemplateDiagnostics — members the template creates', () => {
     it('scopes created members to their own template', () => {
         // a different template (its own diagnose call) assigning 'a' does not help this one
         expect(missing('<p nb-value="this.a"></p>')).toEqual(["Property 'a' does not exist on 'TestContainer'."]);
+    });
+});
+
+describe('computeTemplateDiagnostics — unresolved free identifiers (G1)', () => {
+    const errors = (html: string, source?: string) =>
+        diagnose(html, source).filter(d => d.severity === TemplateDiagnosticSeverity.Error);
+
+    it('reports a camelCase repeat prefix at the use site, naming the lowercased spelling', () => {
+        const html = '<div nb-repeat:fillChoice="this.items"><span nb-value="fillChoiceItem?.unit"></span></div>';
+        const diags = withMessage(diagnose(html), "'fillchoiceItem'");
+        expect(diags.some(d => underlined(html, d) === 'fillChoiceItem' && d.severity === TemplateDiagnosticSeverity.Error)).toBe(true);
+    });
+
+    it('accepts the lowercased prefix', () => {
+        expect(diagnose('<div nb-repeat:fillchoice="this.items"><span nb-value="fillchoiceItem"></span></div>')).toEqual([]);
+    });
+
+    it('reports a camelCase nb-var name at the use site', () => {
+        const html = '<div nb-var:myName="this.name"><span nb-value="myName"></span></div>';
+        const diags = errors(html);
+        expect(diags).toHaveLength(1);
+        expect(underlined(html, diags[0])).toBe('myName');
+        expect(diags[0].message).toContain("'myname'");
+        expect(diagnose('<div nb-var:my-name="this.name"><span nb-value="myName"></span></div>')).toEqual([]);
+    });
+
+    it('reports a parameter injected into nb-event / nb-bound used anywhere else as an error', () => {
+        for (const html of ['<div nb-value="nativeElement.id"></div>',
+                            '<div nb-attr:title="nativeElement.id"></div>',
+                            '<div nb-if="event"></div>',
+                            '<div nb-exec="unSubscribe()"></div>',
+                            '<div nb-bound="data.x"></div>']) {
+            const found = errors(html);
+            expect(found).toHaveLength(1);
+            expect(found[0].message).toContain('is injected only into');
+        }
+    });
+
+    it('accepts the parameters where they are injected', () => {
+        expect(diagnose('<div nb-event:click="this.name = nativeElement.id"></div>')).toEqual([]);
+        expect(diagnose('<div nb-bound="this.name = nativeElement.id"></div>')).toEqual([]);
+        expect(diagnose('<div nb-event:custom="this.save(event, data, element), unSubscribe(), router.go()"></div>')).toEqual([]);
+    });
+
+    it('reports a misspelled injected parameter, naming its spelling', () => {
+        const found = errors('<div nb-event:click="unsubscribe()"></div>');
+        expect(found).toHaveLength(1);
+        expect(found[0].message).toContain("spelled 'unSubscribe'");
+    });
+
+    it('reports bare item / index / count outside an unprefixed repeat, pointing at a prefixed one', () => {
+        const html = '<li nb-repeat:row="this.items"><b nb-value="item"></b></li>';
+        const found = errors(html);
+        expect(found).toHaveLength(1);
+        expect(underlined(html, found[0])).toBe('item');
+        expect(found[0].message).toContain("'rowItem'");
+        expect(diagnose('<li nb-repeat="this.items"><b nb-value="item + index + count"></b></li>')).toEqual([]);
+    });
+
+    it("does not give an nb-repeat's own expression its own params", () => {
+        expect(withMessage(diagnose('<li nb-repeat="item.children"></li>'), "'item' is a repeat parameter")).toHaveLength(1);
+        expect(diagnose('<li nb-repeat="this.items"><ul><li nb-repeat:sub="item"></li></ul></li>')).toEqual([]);
+    });
+
+    it('ignores a repeat whose prefix the runtime refuses', () => {
+        const html = '<li nb-repeat:let="this.items"><b nb-value="letItem"></b></li>';
+        expect(withMessage(diagnose(html), "'letItem' is not defined")).toHaveLength(1);
+    });
+
+    it('warns on an unknown name; stays quiet on globals, transformers, locals and arrow params', () => {
+        const unknown = withMessage(diagnose('<div nb-value="itme"></div>'), "'itme'");
+        expect(unknown).toHaveLength(1);
+        expect(unknown[0].severity).toBe(TemplateDiagnosticSeverity.Warning);
+        expect(diagnose('<div nb-value="Math.max(1, JSON.stringify(this.items).length)"></div>')).toEqual([]);
+        expect(diagnose('<div nb-value="this.items.map(x => x.length)"></div>')).toEqual([]);
+        expect(diagnose('<div nb-var:n="this.items.length" nb-value="n"></div>')).toEqual([]);
+        expect(diagnose('<div nb-value="new Intl.NumberFormat().format(parseInt(this.name)) + structuredClone(undefined)"></div>')).toEqual([]);
+        expect(diagnose('<div nb-event:click="requestAnimationFrame(() => console.log(document.title))"></div>')).toEqual([]);
+    });
+
+    it('resolves registered transformers by their function name', () => {
+        const source = ENTITIES_SOURCE + '@Transformer() class Money { transform(v: unknown) { return v; } }';
+        expect(diagnose('<div nb-value="money(this.name)"></div>', source)).toEqual([]);
+        expect(withMessage(diagnose('<div nb-value="money(this.name)"></div>'), "'money'")).toHaveLength(1);
+    });
+
+    it('suggests this.<member> for a bare class member name', () => {
+        const found = withMessage(diagnose('<div nb-value="items.length"></div>'), "'items'");
+        expect(found).toHaveLength(1);
+        expect(found[0].message).toContain("Did you mean 'this.items'?");
+    });
+
+    it("warns when a bare member name resolves to a window global instead ('name', 'close')", () => {
+        const found = withMessage(diagnose('<div nb-value="name"></div>'), "'window.name'");
+        expect(found).toHaveLength(1);
+        expect(found[0].severity).toBe(TemplateDiagnosticSeverity.Warning);
+        // not a member: plain global, silent
+        expect(diagnose('<div nb-value="status"></div>')).toEqual([]);
+    });
+
+    it('does not report declarations, keys, properties, labels or typeof inside the expression', () => {
+        expect(diagnose('<div nb-value="({ a: 1, b: this.name }).a"></div>')).toEqual([]);
+        expect(diagnose('<div nb-value="this.items.map(function f(v, i) { return f && v + i; })"></div>')).toEqual([]);
+        expect(diagnose('<div nb-value="this.items.map(({ length: n }, [k] = []) => n + k)"></div>')).toEqual([]);
+        expect(diagnose('<div nb-value="typeof missingGlobal"></div>')).toEqual([]);
+        expect(diagnose('<div nb-event:click="let total = 0; for (const x of this.items) { total += x.length; } this.name = String(total)"></div>')).toEqual([]);
+        expect(diagnose('<div nb-event:click="try { this.save() } catch (e) { console.error(e) }"></div>')).toEqual([]);
+    });
+
+    it('treats a shorthand property as a read', () => {
+        const html = '<div nb-value="JSON.stringify({ missing })"></div>';
+        expect(withMessage(diagnose(html), "'missing'").map(d => underlined(html, d))).toEqual(['missing']);
+    });
+
+    it('checks every nb-class / nb-style entry with exact spans', () => {
+        const html = '<div nb-class="{active: actve; wide: this.flag}" nb-style="color: colr; width: #wdth"></div>';
+        expect(diagnose(html).map(d => underlined(html, d))).toEqual(['actve', 'colr', 'wdth']);
+        const arrayHtml = '<div nb-class="[this.name; clss]"></div>';
+        expect(diagnose(arrayHtml).map(d => underlined(arrayHtml, d))).toEqual(['clss']);
+    });
+
+    it('checks {{ }} interpolations in their enclosing scope', () => {
+        const html = '<li nb-repeat="this.items">{{ item }} {{ itme }}</li>';
+        expect(diagnose(html).map(d => underlined(html, d))).toEqual(['itme']);
+    });
+
+    it('maps spans through character references', () => {
+        const html = '<div nb-value="this.flag &amp;&amp; missing"></div>';
+        expect(diagnose(html).map(d => underlined(html, d))).toEqual(['missing']);
+    });
+
+    it('stays silent without a TS association (a $Template may be injected into a repeat elsewhere)', () => {
+        const { analyzer } = analyze();
+        const parsed = parseTemplate('<div nb-value="item.name + nativeElement.id + unknown"></div>');
+        expect(computeTemplateDiagnostics(parsed, '/elsewhere/fragment.html', analyzer)).toEqual([]);
+    });
+
+    it('reports each name once per expression', () => {
+        expect(withMessage(diagnose('<div nb-value="itme + itme"></div>'), "'itme'")).toHaveLength(1);
+    });
+});
+
+describe('computeTemplateDiagnostics — quoted nb-class / nb-style keys (G2)', () => {
+    it('rejects a quoted nb-class key', () => {
+        const html = `<div nb-class="{'a-b': this.flag}"></div>`;
+        expect(diagnose(html).some(d => d.severity === TemplateDiagnosticSeverity.Error && d.message.includes("'a-b'"))).toBe(true);
+    });
+
+    it('rejects a double-quoted key written through &quot; and in the other attribute quote', () => {
+        expect(withMessage(diagnose('<div nb-class="{&quot;a-b&quot;: this.flag}"></div>'), 'taken literally')).toHaveLength(1);
+        expect(withMessage(diagnose(`<div nb-class='{"a-b": this.flag}'></div>`), 'taken literally')).toHaveLength(1);
+    });
+
+    it('accepts an unquoted hyphenated key', () => {
+        expect(diagnose('<div nb-class="{a-b: this.flag}"></div>')).toEqual([]);
+    });
+
+    it('rejects a quoted nb-style property', () => {
+        const found = withMessage(diagnose(`<div nb-style="'color': 'red'"></div>`), 'with its quotes');
+        expect(found).toHaveLength(1);
+        expect(found[0].severity).toBe(TemplateDiagnosticSeverity.Error);
+    });
+});
+
+describe('computeTemplateDiagnostics — nb-bound in a repeat (G3)', () => {
+    it('warns on nb-bound on a repeated element', () => {
+        const found = withMessage(diagnose('<li nb-repeat="this.items" nb-bound="this.save(item)"></li>'), 'nb-bound');
+        expect(found).toHaveLength(1);
+        expect(found[0].severity).toBe(TemplateDiagnosticSeverity.Warning);
+        expect(found[0].message).toContain('repeated element itself');
+    });
+
+    it('warns on nb-bound inside a row that reads the row item, not one that does not', () => {
+        expect(withMessage(diagnose('<li nb-repeat="this.items"><b nb-bound="this.save(item)"></b></li>'), 'nb-bound')).toHaveLength(1);
+        expect(withMessage(diagnose('<li nb-repeat:row="this.items"><b nb-bound="this.save(rowItem, rowIndex)"></b></li>'), 'nb-bound')).toHaveLength(1);
+        expect(withMessage(diagnose('<li nb-repeat:row="this.items"><b nb-bound="this.save(rowCount)"></b></li>'), 'nb-bound')).toHaveLength(1);
+        expect(withMessage(diagnose('<li nb-repeat="this.items"><b nb-bound="this.save(nativeElement)"></b></li>'), 'nb-bound')).toHaveLength(0);
+    });
+});
+
+describe("computeTemplateDiagnostics — '#' in a repeat (G6)", () => {
+    it('hints that a # value reading the row item is frozen per row element', () => {
+        const html = '<li nb-repeat="this.items"><b nb-value="#item.toUpperCase()"></b></li>';
+        const found = withMessage(diagnose(html), 'freezes');
+        expect(found).toHaveLength(1);
+        expect(found[0].severity).toBe(TemplateDiagnosticSeverity.Information);
+    });
+
+    it('covers per-entry # in nb-class / nb-style', () => {
+        expect(withMessage(diagnose('<li nb-repeat="this.items" nb-style="width: #item.length"></li>'), 'freezes')).toHaveLength(1);
+        expect(withMessage(diagnose('<li nb-repeat="this.items" nb-class="{wide: #item.length}"></li>'), 'freezes')).toHaveLength(1);
+    });
+
+    it('stays quiet for a # that reads only an index — the element at position i is always index i', () => {
+        expect(withMessage(diagnose('<li nb-repeat="this.items" nb-attr:data-index="#index"></li>'), 'freezes')).toEqual([]);
+        expect(withMessage(diagnose(`<li nb-repeat="this.items"><b nb-value="#'row ' + (index + 1)"></b></li>`), 'freezes')).toEqual([]);
+        expect(withMessage(diagnose('<li nb-repeat:snap="this.items"><b nb-attr:data-snapshot="#snapIndex"></b></li>'), 'freezes')).toEqual([]);
+        expect(withMessage(diagnose('<li nb-repeat:g="this.items"><b nb-repeat="this.items" nb-value="#gIndex + index"></b></li>'), 'freezes')).toEqual([]);
+    });
+
+    it('still hints for count, for an index next to the item, and for a lookup by index', () => {
+        expect(withMessage(diagnose('<li nb-repeat="this.items"><b nb-value="#count"></b></li>'), 'freezes')).toHaveLength(1);
+        expect(withMessage(diagnose('<li nb-repeat="this.items"><b nb-value="#index + item"></b></li>'), 'freezes')).toHaveLength(1);
+        expect(withMessage(diagnose('<li nb-repeat="this.items"><b nb-value="#this.items[index]"></b></li>'), 'freezes')).toHaveLength(1);
+        expect(withMessage(diagnose('<li nb-repeat="this.items"><b nb-value="#this.items[index + 1].length"></b></li>'), 'freezes')).toHaveLength(1);
+    });
+
+    it('names only the names that can go stale', () => {
+        const found = withMessage(diagnose('<li nb-repeat="this.items"><b nb-value="#index + count"></b></li>'), 'freezes');
+        expect(found).toHaveLength(1);
+        expect(found[0].message).toContain("'count'");
+        expect(found[0].message).not.toContain("'index'");
+    });
+
+    it('stays quiet for nb-bound that reads only an index, on the repeated element or in a row', () => {
+        expect(withMessage(diagnose('<li nb-repeat="this.items" nb-bound="this.save(nativeElement, index)"></li>'), 'nb-bound')).toEqual([]);
+        expect(withMessage(diagnose('<li nb-repeat:row="this.items"><b nb-bound="this.save(rowIndex)"></b></li>'), 'nb-bound')).toEqual([]);
+        expect(withMessage(diagnose('<li nb-repeat="this.items" nb-bound="this.save(this.items[index])"></li>'), 'nb-bound')).toHaveLength(1);
+    });
+
+    it('takes an index passed to .at() as a lookup, any other call as not one', () => {
+        expect(withMessage(diagnose('<li nb-repeat="this.items"><b nb-value="#this.items.at(index)"></b></li>'), 'freezes')).toHaveLength(1);
+        expect(withMessage(diagnose('<li nb-repeat="this.items"><b nb-value="#this.items?.at(-index - 1)"></b></li>'), 'freezes')).toHaveLength(1);
+        expect(withMessage(diagnose('<li nb-repeat="this.items" nb-bound="this.save(this.items.at(index))"></li>'), 'nb-bound')).toHaveLength(1);
+        // documented trade-off: indistinguishable from this.attach(nativeElement, index)
+        expect(withMessage(diagnose('<li nb-repeat="this.items"><b nb-value="#this.labelFor(index)"></b></li>'), 'freezes')).toEqual([]);
+        // the key is the callback's result; index is only compared
+        expect(withMessage(diagnose('<li nb-repeat="this.items"><b nb-value="#this.names[this.items.findIndex(x => x.n === index)]"></b></li>'), 'freezes')).toEqual([]);
+    });
+
+    it('follows an nb-var computed from the row', () => {
+        const found = withMessage(diagnose('<li nb-repeat="this.items" nb-var:label="item.name"><b nb-value="#label"></b></li>'), 'freezes');
+        expect(found).toHaveLength(1);
+        expect(found[0].message).toContain("'label' (from 'item')");
+
+        const chained = withMessage(diagnose('<li nb-repeat:row="this.items" nb-var:a="rowItem" nb-var:b="a.length + rowCount"><b nb-value="#b"></b></li>'), 'freezes');
+        expect(chained).toHaveLength(1);
+        expect(chained[0].message).toContain("'b' (from 'rowItem', 'rowCount')");
+
+        const bound = withMessage(diagnose('<li nb-repeat="this.items"><b nb-var:label="item.name" nb-bound="this.save(label)"></b></li>'), 'nb-bound');
+        expect(bound).toHaveLength(1);
+        expect(bound[0].message).toContain("'label' (from 'item')");
+        expect(bound[0].message).toContain('this row read');
+    });
+
+    it('stays quiet for an nb-var that cannot go stale', () => {
+        // computed from the index only
+        expect(withMessage(diagnose('<li nb-repeat="this.items" nb-var:n="index + 1"><b nb-value="#n"></b></li>'), 'freezes')).toEqual([]);
+        // a constant
+        expect(withMessage(diagnose('<li nb-repeat="this.items" nb-var:n="@item"><b nb-value="#n"></b></li>'), 'freezes')).toEqual([]);
+        // declared outside the repeat
+        expect(withMessage(diagnose('<div nb-var:n="this.name"><li nb-repeat="this.items"><b nb-value="#n + index"></b></li></div>'), 'freezes')).toEqual([]);
+        // reading itself does not loop
+        expect(withMessage(diagnose('<li nb-repeat="this.items" nb-var:n="n"><b nb-value="#n"></b></li>'), 'freezes')).toEqual([]);
+    });
+
+    it('stays quiet for # not reading the row, and for nb-event / nb-repeat', () => {
+        expect(withMessage(diagnose('<li nb-repeat="this.items"><b nb-value="#this.name"></b></li>'), 'freezes')).toEqual([]);
+        expect(withMessage(diagnose('<li nb-repeat="this.items"><b nb-event:click="#this.save(item)"></b></li>'), 'freezes')).toEqual([]);
+        expect(withMessage(diagnose('<li nb-repeat="this.items"><b nb-value="item"></b></li>'), 'freezes')).toEqual([]);
+    });
+});
+
+describe('computeTemplateDiagnostics — bare repeat param that is also a class member', () => {
+    it('still reports it (a bare name never reads the context) and suggests this.<member>', () => {
+        const source = ENTITIES_SOURCE.replace('save(): void {}', 'save(): void {} count = 0;');
+        const found = withMessage(diagnose('<div nb-value="count"></div>', source), 'repeat parameter');
+        expect(found).toHaveLength(1);
+        expect(found[0].severity).toBe(TemplateDiagnosticSeverity.Error);
+        expect(found[0].message).toContain("Did you mean 'this.count'?");
     });
 });
