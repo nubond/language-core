@@ -1,0 +1,38 @@
+{
+  "name": "@nubond/language-core",
+  "description": "Host-independent nuBond template analysis — HTML template parser, TypeScript decorator analyzer and every nb-* template diagnostic — shared by the nuBond VS Code extension and the Parcel template validator",
+  "author": "Dmytro Tomayly",
+  "keywords": [
+    "nubond", "language-service", "template", "html", "nb-bindings", "diagnostics", "analyzer",
+    "parser", "typescript"
+  ],
+  "homepage": "https://github.com/nubond/language-core",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nubond/language-core.git"
+  },
+  "license": "MIT",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "scripts": {
+    "start": "tsc -w -p tsconfig.build.json",
+    "build": "node -e \"require('fs').rmSync('dist/src', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint src",
+    "test": "jest",
+    "test:watch": "jest --watch",
+    "test:coverage": "jest --coverage"
+  },
+  "dependencies": {
+    "typescript": "^5.9.3"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/jest": "^30.0.0",
+    "@types/node": "^20.10.0",
+    "eslint": "^10.10.0",
+    "jest": "^30.3.0",
+    "ts-jest": "^29.4.9",
+    "typescript-eslint": "^8.69.0"
+  }
+}
