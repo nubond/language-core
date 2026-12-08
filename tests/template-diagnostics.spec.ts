@@ -429,3 +429,41 @@ describe('computeTemplateDiagnostics — second review (framework parity)', () =
         expect(diags[0].message).toContain("as '\\;'");
     });
 });
+
+describe('computeTemplateDiagnostics — members the template creates', () => {
+    const missing = (html: string) => withMessage(diagnose(html), 'does not exist').map(d => d.message);
+
+    it('accepts members a binding of the same template assigns (drag-and-drop state)', () => {
+        const html = '<div nb-repeat="this.items"' +
+            ' nb-event:dragstart="this._dragStartIndex = index" nb-event:dragend="delete this._dragStartIndex"' +
+            ' nb-event:dragenter="this.save(this._dragStartIndex, index), this._dragStartIndex = index"' +
+            ' nb-event:drop="delete this._dragStartIndex, this._draggable = false"' +
+            ' nb-attr:draggable="!!this._draggable"></div>' +
+            '<button nb-event:pointerdown="this._draggable = true" nb-event:pointerup="this._draggable = false"></button>';
+        expect(missing(html)).toEqual([]);
+    });
+
+    it('counts compound assignments and ++ / -- updates', () => {
+        expect(missing('<p nb-exec="this.total += 1" nb-value="this.total"></p>')).toEqual([]);
+        expect(missing('<p nb-exec="this.hits ??= 0" nb-value="this.hits"></p>')).toEqual([]);
+        expect(missing('<p nb-event:click="this.clicks++" nb-value="this.clicks"></p>')).toEqual([]);
+        expect(missing('<p nb-event:click="--this.left" nb-value="this.left"></p>')).toEqual([]);
+    });
+
+    it('does not count comparisons, arrows, nested writes, delete, or text in strings', () => {
+        expect(missing('<p nb-if="this.a == 1"></p>')).toEqual(["Property 'a' does not exist on 'TestContainer'."]);
+        expect(missing('<p nb-if="this.a === 1 || this.b >= 2 || this.c <= 3 || this.d != 4"></p>')).toHaveLength(4);
+        expect(missing('<p nb-exec="this.a.b = 1"></p>')).toEqual(["Property 'a' does not exist on 'TestContainer'."]);
+        expect(missing('<p nb-exec="delete this.a"></p>')).toEqual(["Property 'a' does not exist on 'TestContainer'."]);
+        expect(missing('<p nb-exec="this.save(\'this.a = 1\')" nb-value="this.a"></p>')).toEqual(["Property 'a' does not exist on 'TestContainer'."]);
+    });
+
+    it('never counts @ constants (they are not evaluated)', () => {
+        expect(missing('<p nb-value="@this.a = 1"></p><p nb-value="this.a"></p>')).toEqual(["Property 'a' does not exist on 'TestContainer'."]);
+    });
+
+    it('scopes created members to their own template', () => {
+        // a different template (its own diagnose call) assigning 'a' does not help this one
+        expect(missing('<p nb-value="this.a"></p>')).toEqual(["Property 'a' does not exist on 'TestContainer'."]);
+    });
+});

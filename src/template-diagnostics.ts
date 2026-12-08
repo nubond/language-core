@@ -269,6 +269,10 @@ export function computeTemplateDiagnostics(parsed: ParsedTemplate, htmlFilePath:
     const componentTags = new Set<string>(
         analyzer.getEntitiesByType('component').map(e => e.name.toLowerCase()));
 
+    // Members this template creates itself (`this._dragIndex = index` in an
+    // nb-event): they exist at runtime for every other binding of the template.
+    const templateAssignedMembers = collectTemplateAssignedMembers(parsed);
+
     for (const binding of parsed.allBindings) {
         // 1. Check for unknown nb-* attribute names. The runtime supports
         // custom nb-* attributes (Attributes keeps them as plain attributes),
@@ -318,9 +322,8 @@ export function computeTemplateDiagnostics(parsed: ParsedTemplate, htmlFilePath:
             const exprInfo = parseExpression(binding.expression, binding.expressionPrefix);
 
             for (const ref of exprInfo.memberReferences) {
-                const found = associations.some(assoc =>
-                    assoc.members.some(m => m.name === ref.rootMember)
-                );
+                const found = templateAssignedMembers.has(ref.rootMember) ||
+                              associations.some(assoc => assoc.members.some(m => m.name === ref.rootMember));
 
                 if (!found) {
                     const absoluteStart = binding.valueSpan.start + binding.expressionOffset + ref.start;
@@ -1411,6 +1414,44 @@ function checkEntityReferences(parsed: ParsedTemplate, analyzer: DecoratorAnalyz
             }
         }
     }
+}
+
+// ---- Template-created members ----
+
+/** `this.<name>` as an assignment target: `=` or any compound assignment (not `==` / `===` / `=>`). */
+const THIS_MEMBER_ASSIGNMENT = /(?<![\w$.])this\s*\.\s*([A-Za-z_$][\w$]*)\s*(?:\*\*|<<|>>>|>>|&&|\|\||\?\?|[-+*/%&|^])?=(?![=>])/g;
+
+/** `this.<name>++` / `this.<name>--` */
+const THIS_MEMBER_POSTFIX_UPDATE = /(?<![\w$.])this\s*\.\s*([A-Za-z_$][\w$]*)\s*(?:\+\+|--)/g;
+
+/** `++this.<name>` / `--this.<name>` */
+const THIS_MEMBER_PREFIX_UPDATE = /(?:\+\+|--)\s*this\s*\.\s*([A-Za-z_$][\w$]*)(?![\w$])/g;
+
+/**
+ * Root members the template assigns anywhere in its evaluated bindings —
+ * typically an nb-event handler keeping UI state (`this._dragIndex = index`).
+ * A plain assignment creates the property on the context at runtime, so the
+ * class not declaring it is not a mistake. Only the ROOT member counts:
+ * `this.a.b = 1` writes into an existing `a`, it does not create it.
+ * Scanned on masked code, so text in string literals / comments never counts.
+ */
+function collectTemplateAssignedMembers(parsed: ParsedTemplate): Set<string> {
+    const names = new Set<string>();
+
+    for (const binding of parsed.allBindings) {
+        if (!binding.expression || !isEvaluatedBinding(binding)) continue;
+
+        const code = maskNonCode(binding.expression);
+        for (const pattern of [THIS_MEMBER_ASSIGNMENT, THIS_MEMBER_POSTFIX_UPDATE, THIS_MEMBER_PREFIX_UPDATE]) {
+            pattern.lastIndex = 0;
+            let match: RegExpExecArray | null;
+            while ((match = pattern.exec(code)) !== null) {
+                names.add(match[1]);
+            }
+        }
+    }
+
+    return names;
 }
 
 // ---- Identifier helpers ----
